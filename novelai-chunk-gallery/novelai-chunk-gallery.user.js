@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NovelAI Prompt Chunk Gallery
 // @namespace    https://github.com/SmileyTatsu
-// @version      0.4.0
+// @version      0.5.0
 // @description  Replaces the Prompt Chunks popup on novelai.net/image with a searchable thumbnail gallery.
 // @author       SmileyTatsu
 // @homepage     https://github.com/SmileyTatsu/Web-Userscripts/tree/main/novelai-chunk-gallery
@@ -94,7 +94,15 @@
   };
 
   const prefs = Object.assign(
-    { intercept: true, cols: 6, view: 'grid', sort: 'native', iconSel: '' },
+    {
+      intercept: true,
+      cols: 6,
+      view: 'grid',
+      sort: 'native',
+      iconSel: '',
+      lastExport: 0,
+      lastRemind: 0,
+    },
     st.get('prefs', {}),
   );
   const savePrefs = () => st.set('prefs', prefs);
@@ -617,6 +625,12 @@
     }
   }
 
+  const isJsonFile = (f) => /\.json$/i.test(f.name) || f.type === 'application/json';
+  const isJsonDrag = (e) =>
+    [...(e.dataTransfer?.items ?? [])].some(
+      (i) => i.kind === 'file' && (i.type === 'application/json' || i.type === 'text/json'),
+    );
+
   /* ───────────────────────── gallery UI (shadow DOM) ───────────────────────── */
   const svg = (inner, sz = 16, fill = 'none') =>
     `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="${fill}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
@@ -640,6 +654,8 @@
     ext: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
     upload:
       '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
+    download:
+      '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
     folderPlus:
       '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/><line x1="12" x2="12" y1="10" y2="16"/><line x1="9" x2="15" y1="13" y2="13"/>',
     dice: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><path d="M16 8h.01"/><path d="M8 8h.01"/><path d="M8 16h.01"/><path d="M16 16h.01"/><path d="M12 12h.01"/>',
@@ -762,6 +778,11 @@
   .tb.dg{background:transparent;border-color:transparent;color:#ff8a8a}
   .tb.dg.arm{border-color:#ff8a8a}
   .tb:disabled{opacity:.5;pointer-events:none}
+  .dlg label.ck{flex-direction:row;align-items:center;gap:8px;font-size:13px;color:#e8e9f3;cursor:pointer}
+  .dlg input[type=checkbox]{accent-color:#7a7df0;margin:0}
+  .dlg .brow{display:flex;justify-content:space-between;gap:12px;font-size:13px}
+  .dlg .brow b{font-weight:600}
+  .dlg .bnote{font-size:11px;opacity:.6;word-break:break-word}
   `;
 
   function ensureUI() {
@@ -780,12 +801,16 @@
         <span class="sep"></span>
         <button class="ib" id="add" title="New chunk">${ic('plus')}</button>
         <button class="ib" id="addcat" title="New category">${ic('folderPlus')}</button>
+        <span class="sep"></span>
+        <button class="ib" id="export" title="Export backup (JSON)">${ic('download')}</button>
+        <button class="ib" id="import" title="Import backup (JSON, or drop the file here)">${ic('upload')}</button>
+        <span class="sep"></span>
         <button class="ib" id="rescan" title="Reload chunks from the native panel">${ic('refresh')}</button>
         <button class="ib" id="native" title="Open the native panel">${ic('ext')}</button>
         <button class="ib" id="close" title="Close (Esc)">${ic('x')}</button>
       </div>
       <div class="body"><div class="side" id="side"></div><div class="main" id="main"></div></div>
-      <div class="hint">Click a card to copy its text · hover for Edit, Favorite and More (Insert into prompt lives in More; Shift keeps this open) · hover + Ctrl+V or drop an image to set a thumbnail · drag cards (or a sidebar category) to reorder in Native order · Alt+G toggles</div>
+      <div class="hint">Click a card to copy its text · hover for Edit, Favorite and More (Insert into prompt lives in More; Shift keeps this open) · hover + Ctrl+V or drop an image to set a thumbnail · drag cards (or a sidebar category) to reorder in Native order · download / upload icons export and import a JSON backup · Alt+G toggles</div>
       <div class="toast" id="toast"></div>
       <div class="dlgbg" id="dlgbg" hidden></div>
     </div></div><div class="pv" id="pv" hidden></div><div class="menu" id="menu" hidden></div>`;
@@ -841,6 +866,31 @@
     $('#rescan').onclick = () => rescan(true);
     $('#add').onclick = () => openEditor(null);
     $('#addcat').onclick = () => openCatEditor(null);
+    $('#export').onclick = openExport;
+    $('#import').onclick = pickBackupFile;
+    // A dropped backup file is imported (capture phase: cards would otherwise treat any drop as a thumbnail)
+    ui.win.addEventListener(
+      'dragover',
+      (e) => {
+        if (!isJsonDrag(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'copy';
+      },
+      true,
+    );
+    ui.win.addEventListener(
+      'drop',
+      (e) => {
+        const f = [...(e.dataTransfer?.files ?? [])].find(isJsonFile);
+        if (!f) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!ui.dlg.hidden) return toast('Close the open dialog first.');
+        importFile(f);
+      },
+      true,
+    );
     $('#native').onclick = async () => {
       closeGallery();
       await queue(() => openNativeVisible());
@@ -859,12 +909,12 @@
   }
 
   let toastT;
-  function toast(msg) {
+  function toast(msg, ms = 2400) {
     if (!ui) return;
     ui.toast.textContent = msg;
     ui.toast.classList.add('show');
     clearTimeout(toastT);
-    toastT = setTimeout(() => ui.toast.classList.remove('show'), 2400);
+    toastT = setTimeout(() => ui.toast.classList.remove('show'), ms);
   }
 
   function visible() {
@@ -1604,6 +1654,7 @@
     render();
     ui.q.focus();
     rescan(false);
+    remindBackup();
   }
   function closeGallery() {
     state.open = false;
@@ -1633,6 +1684,363 @@
     },
     true,
   );
+
+  /* ───────────────────────── backup: export / import (local only, never touches the site) ───────────────────────── */
+  const BACKUP = {
+    app: 'novelai-chunk-gallery',
+    format: 1,
+    maxFile: 200 * 1024 * 1024,
+    maxChunks: 5000,
+    maxLabel: 300,
+    maxText: 200000,
+    maxThumb: 3 * 1024 * 1024,
+    remindDays: 14,
+  };
+  const THUMB_RE = /^data:image\/(?:webp|jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/;
+  const invalid = (msg) => {
+    throw Object.assign(new Error(msg), { backup: true });
+  };
+
+  function buildBackup(withThumbs) {
+    const chunks = [];
+    for (const c of model.chunks) {
+      if (c.cat === '__official') continue;
+      const m = store.entries[c.id] || {};
+      const o = {
+        label: c.label,
+        expansion: c.expansion,
+        color: c.color,
+        cat: c.cat || '',
+        fav: !!m.fav,
+        uses: m.uses || 0,
+        last: m.last || 0,
+        tags: Array.isArray(m.tags) ? m.tags : [],
+      };
+      const t = thumbs.get(c.id);
+      if (withThumbs && typeof t === 'string' && THUMB_RE.test(t)) o.thumb = t;
+      chunks.push(o);
+    }
+    return {
+      app: BACKUP.app,
+      format: BACKUP.format,
+      version: globalThis.GM_info?.script?.version ?? '',
+      exportedAt: new Date().toISOString(),
+      prefs: { cols: prefs.cols, view: prefs.view, sort: prefs.sort },
+      cats: model.cats.map((c) => ({ label: c.label, color: c.color })),
+      chunks,
+    };
+  }
+
+  const isStr = (v, max) => typeof v === 'string' && v.length <= max;
+  const nonNeg = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
+  function parseChunk(c, i) {
+    if (
+      !c ||
+      !isStr(c.label, BACKUP.maxLabel) ||
+      !c.label.trim() ||
+      !isStr(c.expansion, BACKUP.maxText)
+    )
+      invalid(`Chunk #${i + 1} in the backup is malformed.`);
+    const tags = Array.isArray(c.tags)
+      ? c.tags.filter((t) => isStr(t, 100) && t.trim()).map((t) => t.trim())
+      : [];
+    return {
+      label: c.label,
+      expansion: c.expansion,
+      color: HEX6.test(c.color) ? c.color : '#6B7280',
+      cat: isStr(c.cat, BACKUP.maxLabel) ? c.cat : '',
+      fav: c.fav === true,
+      uses: Math.floor(nonNeg(c.uses)),
+      last: nonNeg(c.last),
+      tags: [...new Set(tags)].slice(0, 50),
+      thumb: isStr(c.thumb, BACKUP.maxThumb) && THUMB_RE.test(c.thumb) ? c.thumb : '',
+    };
+  }
+  function parsePrefs(p) {
+    const bp = {};
+    if (!p || typeof p !== 'object') return bp;
+    if (Number.isInteger(p.cols) && p.cols >= 2 && p.cols <= 10) bp.cols = p.cols;
+    if (p.view === 'grid' || p.view === 'list') bp.view = p.view;
+    if (['native', 'name', 'uses'].includes(p.sort)) bp.sort = p.sort;
+    return bp;
+  }
+  function parseBackup(raw) {
+    if (!raw || typeof raw !== 'object' || raw.app !== BACKUP.app)
+      invalid('That is not a Prompt Chunk Gallery backup.');
+    if (raw.format !== BACKUP.format)
+      invalid(
+        raw.format > BACKUP.format
+          ? 'This backup comes from a newer version of the script. Update the script first.'
+          : 'Unsupported backup format.',
+      );
+    if (!Array.isArray(raw.chunks)) invalid('The backup has no chunk list.');
+    if (raw.chunks.length > BACKUP.maxChunks) invalid('The backup has too many chunks.');
+    const at = typeof raw.exportedAt === 'string' ? Date.parse(raw.exportedAt) : NaN;
+    return {
+      version: isStr(raw.version, 40) ? raw.version : '',
+      exportedAt: Number.isFinite(at) ? at : 0,
+      prefs: parsePrefs(raw.prefs),
+      chunks: raw.chunks.map(parseChunk),
+    };
+  }
+
+  // Match backup chunks to the current ones with the same 3 passes reconcile() uses, then work out what would change.
+  function mergeEntry(m, x, overwrite) {
+    if (overwrite) return { fav: x.fav, uses: x.uses, last: x.last, tags: x.tags };
+    return {
+      fav: !!m.fav || x.fav,
+      uses: Math.max(m.uses || 0, x.uses),
+      last: Math.max(m.last || 0, x.last),
+      tags: [...new Set([...(m.tags || []), ...x.tags])],
+    };
+  }
+  function planImport(b, overwrite) {
+    const cur = model.chunks
+      .filter((c) => c.cat !== '__official')
+      .map((c) => ({ c, h: hash(c.expansion) }));
+    const items = b.chunks.map((x) => ({ x, h: hash(x.expansion), hit: null, how: '' }));
+    const used = new Set();
+    const pass = (how, match) => {
+      for (const it of items) {
+        if (it.hit) continue;
+        const f = cur.find((k) => !used.has(k.c.id) && match(k, it));
+        if (!f) continue;
+        it.hit = f.c;
+        it.how = how;
+        used.add(f.c.id);
+      }
+    };
+    pass('exact', (k, it) => k.c.label === it.x.label && k.h === it.h);
+    pass('name', (k, it) => k.c.label === it.x.label);
+    pass('text', (k, it) => k.h === it.h);
+    const pairs = [],
+      missing = [];
+    let thumbsSet = 0,
+      favsSet = 0,
+      textDiffers = 0;
+    for (const it of items) {
+      if (!it.hit) {
+        missing.push(it.x.label);
+        continue;
+      }
+      const m = store.entries[it.hit.id] || {};
+      const useThumb = !!it.x.thumb && (overwrite || !thumbs.has(it.hit.id));
+      if (useThumb && thumbs.get(it.hit.id) !== it.x.thumb) thumbsSet++;
+      if (mergeEntry(m, it.x, overwrite).fav && !m.fav) favsSet++;
+      if (it.how !== 'exact') textDiffers++;
+      pairs.push({ id: it.hit.id, x: it.x, useThumb });
+    }
+    return { pairs, missing, thumbsSet, favsSet, textDiffers };
+  }
+
+  function applyImport(b, overwrite) {
+    const plan = planImport(b, overwrite);
+    // everything the import touches, so "Undo" restores exactly that and nothing made afterwards
+    const undo = { at: Date.now(), entries: {}, thumbs: {}, prefs: null };
+    for (const { id, useThumb } of plan.pairs) {
+      undo.entries[id] = store.entries[id] ? JSON.parse(JSON.stringify(store.entries[id])) : null;
+      if (useThumb) undo.thumbs[id] = thumbs.get(id) ?? null;
+    }
+    for (const { id, x, useThumb } of plan.pairs) {
+      const m =
+        store.entries[id] || (store.entries[id] = { id, fav: false, uses: 0, last: 0, tags: [] });
+      Object.assign(m, mergeEntry(m, x, overwrite));
+      if (useThumb) setThumb(id, x.thumb);
+    }
+    if (overwrite && Object.keys(b.prefs).length) {
+      undo.prefs = { cols: prefs.cols, view: prefs.view, sort: prefs.sort };
+      Object.assign(prefs, b.prefs);
+      savePrefs();
+    }
+    saveStore();
+    st.set('undo', undo);
+    return plan;
+  }
+
+  function undoImport() {
+    const u = st.get('undo', null);
+    if (!u) return false;
+    for (const [id, m] of Object.entries(u.entries)) {
+      if (m) store.entries[id] = m;
+      else delete store.entries[id];
+    }
+    for (const [id, url] of Object.entries(u.thumbs)) {
+      if (url) setThumb(id, url);
+      else delThumb(id);
+    }
+    if (u.prefs) {
+      Object.assign(prefs, u.prefs);
+      savePrefs();
+    }
+    saveStore();
+    st.del('undo');
+    if (ui) applyCols();
+    if (state.open) render();
+    return true;
+  }
+
+  /* export */
+  const stamp = () => {
+    const d = new Date(),
+      p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+  };
+  function downloadText(name, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.documentElement.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000); // revoking right away can cancel the download
+  }
+  const mb = (n) =>
+    n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`;
+
+  function openExport() {
+    const full = buildBackup(true);
+    if (!full.chunks.length) return toast('No chunks loaded yet. Press reload first.');
+    const nThumbs = full.chunks.filter((c) => c.thumb).length;
+    const sizeFull = JSON.stringify(full).length;
+    const sizeLite = JSON.stringify(buildBackup(false)).length;
+    ui.dlg.innerHTML = `<div class="dlg" style="width:min(460px,92%)">
+      <h2>Export backup</h2>
+      <div class="brow"><span>Chunks</span><b>${full.chunks.length}</b></div>
+      <div class="brow"><span>Thumbnails</span><b>${nThumbs}</b></div>
+      <label class="ck"><input type="checkbox" id="b-thumbs" checked> Include thumbnails <span id="b-size" class="bnote"></span></label>
+      <div class="dhint" style="text-align:left">Saves chunk text, categories, order, favorites, tags, usage and thumbnails to one JSON file. It stays on this computer; anything you save it to can read your prompts. Reload first if you changed chunks on the site.</div>
+      <div class="btns"><span class="sp"></span><button class="tb" id="b-cancel">Cancel</button><button class="tb pri" id="b-go">Download</button></div></div>`;
+    ui.dlg.hidden = false;
+    const $ = (q) => ui.dlg.querySelector(q);
+    const withT = $('#b-thumbs');
+    const size = () => ($('#b-size').textContent = `(~${mb(withT.checked ? sizeFull : sizeLite)})`);
+    withT.onchange = size;
+    size();
+    $('#b-cancel').onclick = closeDlg;
+    $('#b-go').onclick = () => {
+      const data = buildBackup(withT.checked);
+      downloadText(`ncg-backup-${stamp()}.json`, JSON.stringify(data));
+      prefs.lastExport = Date.now();
+      savePrefs();
+      closeDlg();
+      toast(`Backup downloaded (${data.chunks.length} chunks).`);
+    };
+    $('#b-go').focus();
+  }
+
+  /* import */
+  function pickBackupFile() {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = '.json,application/json';
+    inp.onchange = () => {
+      const f = inp.files?.[0];
+      if (f) importFile(f);
+    };
+    inp.click();
+  }
+  async function importFile(file) {
+    try {
+      if (file.size > BACKUP.maxFile) invalid('That file is too large to be a backup.');
+      let raw;
+      try {
+        raw = JSON.parse(await file.text());
+      } catch {
+        invalid('That file is not valid JSON.');
+      }
+      const b = parseBackup(raw);
+      await queue(async () => {}); // let a pending chunk load finish: the backup is matched against it
+      if (!model.chunks.some((c) => c.cat !== '__official'))
+        return toast('No chunks loaded yet. Press reload, then import again.');
+      openImport(b, file.name);
+    } catch (e) {
+      if (!e?.backup) console.warn('[ncg] import failed', e);
+      toast(e?.backup ? e.message : 'Could not read that backup.', 4000);
+    }
+  }
+  function openImport(b, fileName) {
+    ui.dlg.innerHTML = `<div class="dlg" style="width:min(500px,92%)">
+      <h2>Import backup</h2>
+      <div class="dhint" style="text-align:left">${esc(fileName)}${b.exportedAt ? ` · exported ${esc(new Date(b.exportedAt).toLocaleString())}` : ''}${b.version ? ` · v${esc(b.version)}` : ''}</div>
+      <div id="b-sum" style="display:flex;flex-direction:column;gap:6px"></div>
+      <label class="ck"><input type="checkbox" id="b-over"> Overwrite existing favorites, usage, tags, thumbnails and view settings</label>
+      <div class="dhint" style="text-align:left">Off: only gaps are filled. Existing thumbnails stay, favorites and tags are merged, usage keeps the higher count. Nothing is ever deleted.</div>
+      <div class="btns"><span class="sp"></span><button class="tb" id="b-cancel">Cancel</button><button class="tb pri" id="b-go">Import</button></div></div>`;
+    ui.dlg.hidden = false;
+    const $ = (q) => ui.dlg.querySelector(q);
+    const over = $('#b-over');
+    let plan;
+    const sum = () => {
+      plan = planImport(b, over.checked);
+      const row = (k, v) => `<div class="brow"><span>${k}</span><b>${v}</b></div>`;
+      const miss = plan.missing.slice(0, 8).map(esc).join(', ');
+      const note = (t) => `<div class="bnote">${t}</div>`;
+      const rows = [
+        row('Chunks in backup', b.chunks.length),
+        row('Matched to your chunks', plan.pairs.length),
+        row('Thumbnails to restore', plan.thumbsSet),
+        row('Favorites to restore', plan.favsSet),
+      ];
+      if (plan.textDiffers)
+        rows.push(
+          note(
+            `${plan.textDiffers} matched by name or by text only (the other changed since the backup).`,
+          ),
+        );
+      if (plan.missing.length) {
+        const more = plan.missing.length > 8 ? `, and ${plan.missing.length - 8} more` : '';
+        rows.push(
+          row('Not found in NovelAI', plan.missing.length),
+          note(`${miss}${more}. They are skipped: add them on NovelAI, then import again.`),
+        );
+      }
+      $('#b-sum').innerHTML = rows.join('');
+      $('#b-go').disabled = !plan.pairs.length;
+    };
+    over.onchange = sum;
+    sum();
+    $('#b-cancel').onclick = closeDlg;
+    $('#b-go').onclick = () => {
+      const r = applyImport(b, over.checked);
+      render();
+      ui.dlg.innerHTML = `<div class="dlg" style="width:min(420px,92%)">
+        <h2>Import complete</h2>
+        <div class="brow"><span>Chunks restored</span><b>${r.pairs.length}</b></div>
+        <div class="brow"><span>Thumbnails</span><b>${r.thumbsSet}</b></div>
+        <div class="brow"><span>Favorites</span><b>${r.favsSet}</b></div>
+        <div class="btns"><button class="tb" id="b-undo">Undo import</button><span class="sp"></span><button class="tb pri" id="b-done">Done</button></div></div>`;
+      $('#b-done').onclick = closeDlg;
+      $('#b-undo').onclick = () => {
+        undoImport();
+        closeDlg();
+        toast('Import undone.');
+      };
+      $('#b-done').focus();
+    };
+  }
+
+  // Soft reminder: only when there is local-only data worth protecting, at most once per remindDays.
+  function remindBackup() {
+    const day = 864e5,
+      now = Date.now();
+    if (now - Math.max(prefs.lastExport || 0, prefs.lastRemind || 0) < BACKUP.remindDays * day)
+      return;
+    const hasData =
+      thumbs.size > 0 || Object.values(store.entries).some((m) => m.fav || m.uses > 0);
+    if (!hasData) return;
+    prefs.lastRemind = now;
+    savePrefs();
+    const ago = prefs.lastExport
+      ? `${Math.floor((now - prefs.lastExport) / day)} days ago`
+      : 'never';
+    toast(`Last backup: ${ago}. The download icon in the top bar saves one.`, 7000);
+  }
+  async function menuBackup(fn) {
+    if (!state.open) openGallery();
+    await queue(async () => {}); // wait for the chunk load that opening the gallery starts
+    fn();
+  }
 
   /* ───────────────────────── interception of the native panel ───────────────────────── */
   // Selector-free: whenever the native panel appears without us driving it, take over.
@@ -1672,6 +2080,7 @@
     ui.win.classList.remove('busy');
     render();
     ui.q.focus();
+    remindBackup();
   }
   new MutationObserver(() => {
     const open = !!getPanel();
@@ -1694,6 +2103,14 @@
   );
   if (typeof GM_registerMenuCommand === 'function') {
     GM_registerMenuCommand('Open chunk gallery', toggleGallery);
+    GM_registerMenuCommand('Export backup (JSON)', () => menuBackup(openExport));
+    GM_registerMenuCommand('Import backup (JSON)', () => {
+      if (!state.open) openGallery();
+      pickBackupFile(); // straight from the click: the file picker needs the user gesture
+    });
+    GM_registerMenuCommand('Undo last backup import', () =>
+      alert(undoImport() ? 'Last import undone.' : 'Nothing to undo.'),
+    );
     GM_registerMenuCommand('Toggle replacing the native panel', () => {
       prefs.intercept = !prefs.intercept;
       savePrefs();
@@ -1717,6 +2134,11 @@
     closeGallery,
     insertChunk,
     refreshModel,
+    buildBackup,
+    parseBackup,
+    planImport,
+    applyImport,
+    undoImport,
   };
   console.log('[ncg] Prompt Chunk Gallery loaded');
 })();
